@@ -1,0 +1,6 @@
+{
+  "name": "Frameward",
+  "description": "Content creator growth and monetization company connecting to YouTube Studio analytics for advanced channel evaluation, video diagnostics, and revenue strategy modeling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
