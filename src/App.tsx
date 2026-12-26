@@ -36,13 +36,23 @@ import { RedaksiTeamView } from './components/RedaksiTeamView';
 import { MonetizationView } from './components/MonetizationView';
 import { ContentLabView } from './components/ContentLabView';
 import { ConnectStudioView } from './components/ConnectStudioView';
-import { recalcActStarts, UPGRADE_BACKLOG_ITEMS, type ContentIdea, type ReelActKey } from './lib/contentLab';
+import {
+  recalcActStarts,
+  syncActsToVoDuration,
+  UPGRADE_BACKLOG_ITEMS,
+  type ContentIdea,
+  type ReelActKey,
+  type TransferredVoAudio,
+} from './lib/contentLab';
 import type { RedaksiDraft } from './lib/vethinkPipeline';
 
 const ACT_KEYS: ReelActKey[] = ['hook', 'analogy', 'mechanism', 'climax', 'twist', 'payoff'];
 
-function convertRedaksiDraftToContentIdea(draft: RedaksiDraft): ContentIdea {
-  const mappedActs = recalcActStarts(
+function convertRedaksiDraftToContentIdea(
+  draft: RedaksiDraft,
+  voDurationSec?: number | null
+): ContentIdea {
+  const baseActs = recalcActStarts(
     draft.penulisan.storyboardActs.slice(0, 6).map((act, idx) => ({
       key: ACT_KEYS[idx] ?? 'payoff',
       label: `${act.actNumber}. ${act.stage}`,
@@ -55,6 +65,12 @@ function convertRedaksiDraftToContentIdea(draft: RedaksiDraft): ContentIdea {
       claimNote: idx === 4 ? draft.kajian.scienceFact : undefined,
     }))
   );
+
+  const targetSec =
+    voDurationSec && Number.isFinite(voDurationSec) && voDurationSec > 0
+      ? voDurationSec
+      : draft.estimatedDurationSec;
+  const mappedActs = syncActsToVoDuration(baseActs, targetSec);
 
   return {
     id: `redaksi-idea-${draft.id}`,
@@ -94,6 +110,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [redaksiSeedTopic, setRedaksiSeedTopic] = useState<string | null>(null);
   const [incomingReelIdea, setIncomingReelIdea] = useState<ContentIdea | null>(null);
+  const [incomingVoAudio, setIncomingVoAudio] = useState<TransferredVoAudio | null>(null);
 
   useEffect(() => {
     saveWorkspace(workspace);
@@ -500,11 +517,19 @@ export default function App() {
               evaluation={evaluation}
               seedTopic={redaksiSeedTopic}
               onClearSeedTopic={() => setRedaksiSeedTopic(null)}
-              onSendToReelsLab={(draft) => {
-                const converted = convertRedaksiDraftToContentIdea(draft);
+              onSendToReelsLab={(draft, voAudio) => {
+                const converted = convertRedaksiDraftToContentIdea(
+                  draft,
+                  voAudio?.durationSec ?? null
+                );
                 setIncomingReelIdea(converted);
+                setIncomingVoAudio(voAudio ?? null);
                 handleNavigate('content');
-                setToast('Naskah Tim Redaksi dikirim ke Content & Reels Lab (360×640).');
+                setToast(
+                  voAudio?.durationSec
+                    ? `VO (${voAudio.durationSec.toFixed(1)}s) & naskah dikirim ke Content & Reels Lab — animasi disesuaikan.`
+                    : 'Naskah Tim Redaksi dikirim ke Content & Reels Lab (360×640).'
+                );
               }}
             />
           )}
@@ -516,7 +541,9 @@ export default function App() {
               summary={summary}
               evaluation={evaluation}
               incomingIdea={incomingReelIdea}
+              incomingVoAudio={incomingVoAudio}
               onClearIncomingIdea={() => setIncomingReelIdea(null)}
+              onClearIncomingVoAudio={() => setIncomingVoAudio(null)}
               onSendToRedaksi={(topic) => {
                 setRedaksiSeedTopic(topic);
                 handleNavigate('redaksi');

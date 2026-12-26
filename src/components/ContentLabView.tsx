@@ -4,14 +4,22 @@ import {
   Check,
   Clapperboard,
   Download,
+  ExternalLink,
   FileCode2,
   FileText,
+  Film,
   Image as ImageIcon,
+  Loader2,
   Music,
   Plus,
   RefreshCw,
+  Search,
+  Sparkles,
   Trash2,
   Users,
+  Video,
+  Wand2,
+  X,
 } from 'lucide-react';
 import type {
   ChannelEvaluation,
@@ -25,12 +33,32 @@ import {
   generateIdeasFromAnalysis,
   QA_CHECKLIST_ITEMS,
   recalcActStarts,
+  sanitizeVethinkAnimScene,
+  suggestVethinkAnimationPrompt,
+  syncActsToVoDuration,
   UPGRADE_BACKLOG_ITEMS,
+  type ActVisualMode,
   type ClaimConfidence,
   type ContentIdea,
+  type PexelsClip,
+  type SceneTheme,
   type StoryboardAct,
+  type TransferredVoAudio,
+  type VethinkAnimQuality,
+  type VethinkAnimScene,
+  type VisualDirectorPlan,
 } from '../lib/contentLab';
 import { buildStandaloneReelHtml } from '../lib/reelHtmlExport';
+import {
+  ACT_VISUAL_MODE_OPTIONS,
+  DEFAULT_VETHINK_LOGO_URL,
+  DEFAULT_VETHINK_NAME,
+  renderReelVideoWithVo,
+  resolveSceneTheme,
+  SCENE_THEME_OPTIONS,
+  suggestPexelsQuery,
+} from '../lib/reelVideoExport';
+import { drawVethinkAnimScene } from '../lib/vethinkAnimRenderer';
 import { ReelPreviewPlayer } from './ReelPreviewPlayer';
 
 interface ContentLabViewProps {
@@ -38,7 +66,9 @@ interface ContentLabViewProps {
   summary: ChannelSummary;
   evaluation: ChannelEvaluation;
   incomingIdea?: ContentIdea | null;
+  incomingVoAudio?: TransferredVoAudio | null;
   onClearIncomingIdea?: () => void;
+  onClearIncomingVoAudio?: () => void;
   onSendToRedaksi?: (topic: string) => void;
 }
 
@@ -63,6 +93,35 @@ function downloadTextFile(filename: string, content: string, mimeType: string) {
   URL.revokeObjectURL(url);
 }
 
+function VethinkSceneThumb({ scene }: { scene: VethinkAnimScene }) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.save();
+    ctx.setTransform(canvas.width / 360, 0, 0, canvas.height / 640, 0, 0);
+    drawVethinkAnimScene(ctx, scene, {
+      time: 1.5,
+      duration: 8,
+      showAtmosphere: true,
+      staticThumbnail: true,
+    });
+    ctx.restore();
+  }, [scene]);
+
+  return (
+    <canvas
+      ref={ref}
+      width={72}
+      height={128}
+      className="h-12 w-7 rounded object-cover shrink-0 border border-[#D0D5DD]"
+      aria-label={`Pratinjau ${scene.title}`}
+    />
+  );
+}
+
 function loadLabState(
   storageKey: string,
   generatedIdeas: ContentIdea[],
@@ -77,13 +136,16 @@ function loadLabState(
           parsed.activeIdeaId && parsed.ideas.some((i) => i.id === parsed.activeIdeaId)
             ? parsed.activeIdeaId
             : parsed.ideas[0].id;
+        const rawHandle =
+          typeof parsed.watermarkHandle === 'string' ? parsed.watermarkHandle.trim() : '';
+        const migratedHandle =
+          !rawHandle || /^@?(chartdata|vethink\.id)$/i.test(rawHandle)
+            ? defaultHandle
+            : rawHandle;
         return {
           ideas: parsed.ideas,
           activeIdeaId: activeId,
-          watermarkHandle:
-            typeof parsed.watermarkHandle === 'string' && parsed.watermarkHandle.trim()
-              ? parsed.watermarkHandle
-              : defaultHandle,
+          watermarkHandle: migratedHandle,
           checkedQaIds: Array.isArray(parsed.checkedQaIds) ? parsed.checkedQaIds : [],
         };
       }
@@ -105,11 +167,13 @@ export function ContentLabView({
   summary,
   evaluation,
   incomingIdea,
+  incomingVoAudio,
   onClearIncomingIdea,
+  onClearIncomingVoAudio,
   onSendToRedaksi,
 }: ContentLabViewProps) {
   const storageKey = `frameward_content_lab_v1_${channel.id}`;
-  const defaultHandle = channel.handle?.trim() || '@vethink.id';
+  const defaultHandle = DEFAULT_VETHINK_NAME;
 
   const deepReport = useMemo(
     () => analyzeChannelDeep(channel, evaluation, summary),
@@ -136,10 +200,62 @@ export function ContentLabView({
   const [notice, setNotice] = useState<string | null>(null);
 
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioDataUrl, setAudioDataUrl] = useState<string | null>(null);
   const [audioName, setAudioName] = useState<string | null>(null);
-  const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
-  const [logoName, setLogoName] = useState<string | null>(null);
+  const [audioDurationSec, setAudioDurationSec] = useState<number | null>(null);
+  const [logoDataUrl, setLogoDataUrl] = useState<string | null>(DEFAULT_VETHINK_LOGO_URL);
+  const [logoName, setLogoName] = useState<string | null>('Vethink.id (default)');
+  const [renderingVideo, setRenderingVideo] = useState(false);
+  const [renderProgress, setRenderProgress] = useState<{ pct: number; cur: number; total: number } | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
   const audioObjectUrlRef = useRef<string | null>(null);
+
+  // Pexels hybrid stock video state
+  const [pexelsConfigured, setPexelsConfigured] = useState<boolean | null>(null);
+  const [pexelsAutoLoading, setPexelsAutoLoading] = useState(false);
+  const [pexelsSearchingAct, setPexelsSearchingAct] = useState<string | null>(null);
+  const [pexelsCandidates, setPexelsCandidates] = useState<Record<string, PexelsClip[]>>({});
+  const [pexelsPageByAct, setPexelsPageByAct] = useState<Record<string, number>>({});
+  const [pexelsHasMoreByAct, setPexelsHasMoreByAct] = useState<Record<string, boolean>>({});
+  const [pexelsNormalizedByAct, setPexelsNormalizedByAct] = useState<Record<string, string>>({});
+  const [pexelsError, setPexelsError] = useState<string | null>(null);
+
+  // Studio Animasi Vethink state
+  const [vethinkStudioUrl, setVethinkStudioUrl] = useState('https://studio-animasi-vethink.ai.studio');
+  const [vethinkQuality, setVethinkQuality] = useState<VethinkAnimQuality>('default');
+  const [vethinkGeneratingAct, setVethinkGeneratingAct] = useState<string | null>(null);
+  const [vethinkAutoProgress, setVethinkAutoProgress] = useState<{ done: number; total: number } | null>(null);
+  const [vethinkError, setVethinkError] = useState<string | null>(null);
+
+  // Sutradara Visual AI state
+  const [visualDirectorBusy, setVisualDirectorBusy] = useState(false);
+  const [visualDirectorStep, setVisualDirectorStep] = useState<string | null>(null);
+  const [visualDirectorError, setVisualDirectorError] = useState<string | null>(null);
+  const [visualPlanSummary, setVisualPlanSummary] = useState<string | null>(null);
+  const [visualDirectorIncludeVethink, setVisualDirectorIncludeVethink] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/pexels/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { configured?: boolean } | null) => {
+        if (active) setPexelsConfigured(Boolean(data?.configured));
+      })
+      .catch(() => {
+        if (active) setPexelsConfigured(false);
+      });
+    fetch('/api/studio/animation/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { studioUrl?: string } | null) => {
+        if (active && data?.studioUrl) setVethinkStudioUrl(data.studioUrl);
+      })
+      .catch(() => {
+        // Keep default Studio Animasi Vethink URL
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -154,6 +270,7 @@ export function ContentLabView({
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
       }
+      renderAbortRef.current?.abort();
     };
   }, []);
 
@@ -162,6 +279,11 @@ export function ContentLabView({
     const t = window.setTimeout(() => setNotice(null), 3200);
     return () => window.clearTimeout(t);
   }, [notice]);
+
+  useEffect(() => {
+    setVisualPlanSummary(null);
+    setVisualDirectorError(null);
+  }, [labState.activeIdeaId]);
 
   useEffect(() => {
     if (!incomingIdea) return;
@@ -180,11 +302,29 @@ export function ContentLabView({
     onClearIncomingIdea?.();
   }, [incomingIdea, onClearIncomingIdea]);
 
+  useEffect(() => {
+    if (!incomingVoAudio) return;
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current);
+      audioObjectUrlRef.current = null;
+    }
+    setAudioUrl(incomingVoAudio.dataUrl || incomingVoAudio.url);
+    setAudioDataUrl(incomingVoAudio.dataUrl || null);
+    setAudioName(`${incomingVoAudio.name} · ${incomingVoAudio.voiceName}`);
+    setAudioDurationSec(incomingVoAudio.durationSec);
+    setNotice(
+      incomingVoAudio.durationSec
+        ? `VO "${incomingVoAudio.voiceName}" (${incomingVoAudio.durationSec.toFixed(1)}s) ditransfer & animasi disinkronkan.`
+        : `VO "${incomingVoAudio.voiceName}" ditransfer ke Content & Reels Lab.`
+    );
+    onClearIncomingVoAudio?.();
+  }, [incomingVoAudio, onClearIncomingVoAudio]);
+
   const activeIdea =
     labState.ideas.find((i) => i.id === labState.activeIdeaId) ?? labState.ideas[0];
 
   const totalSec = activeIdea
-    ? activeIdea.acts.reduce((s, a) => s + a.durationSec, 0)
+    ? Number(activeIdea.acts.reduce((s, a) => s + a.durationSec, 0).toFixed(1))
     : 0;
 
   const updateActiveIdea = (updater: (idea: ContentIdea) => ContentIdea) => {
@@ -371,6 +511,507 @@ export function ContentLabView({
     });
   };
 
+  const handleSyncToVoAndScript = (targetSec?: number | null) => {
+    const duration = targetSec ?? audioDurationSec;
+    if (!activeIdea || !duration || duration <= 0) return;
+    updateActiveIdea((idea) => ({
+      ...idea,
+      acts: syncActsToVoDuration(idea.acts, duration),
+    }));
+    setNotice(`Timing 6 babak disesuaikan ke durasi VO ${duration.toFixed(1)}s berdasarkan panjang naskah.`);
+  };
+
+  const fetchPexelsClips = async (
+    query: string,
+    options?: {
+      perPage?: number;
+      page?: number;
+      excludeIds?: number[];
+      backupQuery?: string;
+      subject?: string;
+      targetDuration?: number;
+    }
+  ): Promise<{ clips: PexelsClip[]; normalizedQuery: string; page: number; hasMore: boolean }> => {
+    const params = new URLSearchParams({
+      query,
+      per_page: String(options?.perPage ?? 4),
+      page: String(options?.page ?? 1),
+    });
+    if (options?.excludeIds && options.excludeIds.length > 0) {
+      params.set('exclude_ids', options.excludeIds.join(','));
+    }
+    if (options?.backupQuery && options.backupQuery.trim()) {
+      params.set('backup_query', options.backupQuery.trim());
+    }
+    if (options?.subject && options.subject.trim()) {
+      params.set('subject', options.subject.trim());
+    }
+    if (options?.targetDuration && Number.isFinite(options.targetDuration) && options.targetDuration > 0) {
+      params.set('target_duration', String(Math.round(options.targetDuration)));
+    }
+    const res = await fetch(`/api/pexels/search?${params.toString()}`);
+    const data = (await res.json().catch(() => null)) as {
+      clips?: PexelsClip[];
+      normalizedQuery?: string;
+      page?: number;
+      hasMore?: boolean;
+      error?: string;
+    } | null;
+    if (!res.ok) {
+      throw new Error(data?.error || 'Gagal mencari video di Pexels.');
+    }
+    return {
+      clips: Array.isArray(data?.clips) ? data.clips : [],
+      normalizedQuery: data?.normalizedQuery || query,
+      page: Number(data?.page) || 1,
+      hasMore: Boolean(data?.hasMore),
+    };
+  };
+
+  const handleSearchPexelsForAct = async (idx: number, nextPage = 1) => {
+    if (!activeIdea) return;
+    const act = activeIdea.acts[idx];
+    if (!act) return;
+    const theme = resolveSceneTheme(act, idx, activeIdea.acts.length, activeIdea.title);
+    const query = suggestPexelsQuery(activeIdea.title, act, theme);
+    const otherUsedIds = activeIdea.acts
+      .filter((a, i) => i !== idx && a.pexelsClip?.id)
+      .map((a) => a.pexelsClip!.id);
+
+    setPexelsError(null);
+    setPexelsSearchingAct(act.key);
+    try {
+      const result = await fetchPexelsClips(query, {
+        perPage: 4,
+        page: nextPage,
+        excludeIds: nextPage === 1 ? otherUsedIds : [],
+        backupQuery: act.pexelsBackupQuery,
+        subject: act.pexelsSubject,
+        targetDuration: act.durationSec,
+      });
+      setPexelsCandidates((prev) => ({ ...prev, [act.key]: result.clips }));
+      setPexelsPageByAct((prev) => ({ ...prev, [act.key]: result.page }));
+      setPexelsHasMoreByAct((prev) => ({ ...prev, [act.key]: result.hasMore }));
+      setPexelsNormalizedByAct((prev) => ({ ...prev, [act.key]: result.normalizedQuery }));
+
+      const onlyFallback =
+        result.clips.length > 0 && result.clips.every((c) => c.matchQuality === 'fallback');
+
+      if (result.clips.length === 0) {
+        setNotice(
+          `Tidak ada klip Pexels vertikal untuk "${query}". Coba kata kunci lebih sederhana atau gunakan animasi.`
+        );
+      } else if (onlyFallback) {
+        setNotice(
+          `Hanya ditemukan klip umum untuk "${query}". Coba perbaiki kata kunci Pexels/Cadangan agar lebih sesuai naskah.`
+        );
+      } else if (result.normalizedQuery.toLowerCase() !== query.trim().toLowerCase()) {
+        setNotice(
+          `Ditemukan ${result.clips.length} klip relevan (diterjemahkan: "${query}" → "${result.normalizedQuery}").`
+        );
+      } else {
+        setNotice(`Ditemukan ${result.clips.length} klip relevan untuk "${query}".`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mencari video Pexels.';
+      setPexelsError(msg);
+      setNotice(msg);
+    } finally {
+      setPexelsSearchingAct(null);
+    }
+  };
+
+  const handleAutoFillPexelsAll = async (
+    overrideActs?: StoryboardAct[],
+    options?: { respectAnimationOnly?: boolean; clearUnmatched?: boolean; silentNotice?: boolean }
+  ): Promise<{ attached: number; skippedAnimation: number; fallbackToAnimation: number }> => {
+    const empty = { attached: 0, skippedAnimation: 0, fallbackToAnimation: 0 };
+    if (!activeIdea || (pexelsAutoLoading && !overrideActs)) return empty;
+    const sourceActs = overrideActs ?? activeIdea.acts;
+    const respectAnimationOnly = Boolean(options?.respectAnimationOnly);
+    const clearUnmatched = Boolean(options?.clearUnmatched);
+
+    setPexelsError(null);
+    setPexelsAutoLoading(true);
+    if (!options?.silentNotice) {
+      setNotice('Mengambil video Pexels unik & relevan untuk setiap babak...');
+    }
+
+    try {
+      let attached = 0;
+      let skippedAnimation = 0;
+      let fallbackToAnimation = 0;
+      const usedIds: number[] = [];
+      const nextCandidatesMap: Record<string, PexelsClip[]> = {};
+      const nextHasMoreMap: Record<string, boolean> = {};
+      const nextNormMap: Record<string, string> = {};
+      const updates: Array<{
+        idx: number;
+        query: string;
+        clip: PexelsClip | null;
+        forceAnimation?: boolean;
+      }> = [];
+
+      for (let i = 0; i < sourceActs.length; i += 1) {
+        const act = sourceActs[i];
+        const theme = resolveSceneTheme(act, i, sourceActs.length, activeIdea.title);
+        if (theme === 'endcard') continue;
+        if (respectAnimationOnly && act.visualMode === 'animation') {
+          skippedAnimation += 1;
+          continue;
+        }
+        const query = suggestPexelsQuery(activeIdea.title, act, theme);
+        const result = await fetchPexelsClips(query, {
+          perPage: 4,
+          page: 1,
+          excludeIds: usedIds,
+          backupQuery: act.pexelsBackupQuery,
+          subject: act.pexelsSubject,
+          targetDuration: act.durationSec,
+        });
+        nextCandidatesMap[act.key] = result.clips;
+        nextHasMoreMap[act.key] = result.hasMore;
+        nextNormMap[act.key] = result.normalizedQuery;
+
+        const bestClip =
+          result.clips.find((c) => c.matchQuality !== 'fallback') ?? null;
+
+        if (bestClip) {
+          usedIds.push(bestClip.id);
+          updates.push({
+            idx: i,
+            query: act.pexelsQuery?.trim() || result.normalizedQuery,
+            clip: bestClip,
+          });
+          attached += 1;
+        } else {
+          fallbackToAnimation += 1;
+          if (clearUnmatched || respectAnimationOnly) {
+            updates.push({
+              idx: i,
+              query: act.pexelsQuery?.trim() || result.normalizedQuery,
+              clip: null,
+              forceAnimation: true,
+            });
+          }
+        }
+      }
+
+      setPexelsCandidates((prev) => ({ ...prev, ...nextCandidatesMap }));
+      setPexelsHasMoreByAct((prev) => ({ ...prev, ...nextHasMoreMap }));
+      setPexelsNormalizedByAct((prev) => ({ ...prev, ...nextNormMap }));
+
+      if (updates.length > 0) {
+        updateActiveIdea((idea) => ({
+          ...idea,
+          acts: idea.acts.map((act, idx) => {
+            const match = updates.find((u) => u.idx === idx);
+            if (!match) return act;
+            if (!match.clip) {
+              return {
+                ...act,
+                pexelsQuery: match.query,
+                pexelsClip: null,
+                visualMode: match.forceAnimation ? 'animation' : act.visualMode,
+              };
+            }
+            return {
+              ...act,
+              pexelsQuery: match.query,
+              pexelsClip: match.clip,
+              visualMode: act.visualMode === 'pexels' ? 'pexels' : 'hybrid',
+            };
+          }),
+        }));
+      }
+
+      if (!options?.silentNotice) {
+        if (attached > 0) {
+          const extra =
+            fallbackToAnimation > 0
+              ? ` · ${fallbackToAnimation} babak tanpa klip kuat dialihkan ke animasi`
+              : '';
+          setNotice(`${attached} video Pexels relevan berhasil dipasang${extra}.`);
+        } else {
+          setNotice(
+            'Belum ditemukan klip Pexels yang cukup cocok dengan naskah. Babak dijaga tetap memakai animasi.'
+          );
+        }
+      }
+      return { attached, skippedAnimation, fallbackToAnimation };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengambil video Pexels.';
+      setPexelsError(msg);
+      if (!options?.silentNotice) setNotice(msg);
+      return empty;
+    } finally {
+      setPexelsAutoLoading(false);
+    }
+  };
+
+  const handleRunVisualDirector = async () => {
+    if (!activeIdea || visualDirectorBusy || vethinkAutoProgress || vethinkGeneratingAct) return;
+    setVisualDirectorError(null);
+    setPexelsError(null);
+    setVethinkError(null);
+    setVisualDirectorBusy(true);
+    setVisualDirectorStep('1/3 Menganalisis naskah dengan AI...');
+    setNotice('Sutradara Visual AI sedang membaca seluruh 6 babak naskah...');
+
+    try {
+      const res = await fetch('/api/studio/plan-visuals', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: activeIdea.title,
+          niche: channel.niche,
+          acts: activeIdea.acts.map((act) => ({
+            key: act.key,
+            label: act.label,
+            durationSec: act.durationSec,
+            voiceOverLine: act.voiceOverLine,
+            visualPrompt: act.visualPrompt,
+            chipText: act.chipText,
+          })),
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | (VisualDirectorPlan & { error?: string })
+        | null;
+      if (!res.ok || !Array.isArray(data?.acts)) {
+        throw new Error(data?.error || 'Gagal menjalankan Sutradara Visual AI.');
+      }
+
+      const planSummary = data.summary || 'Rencana visual berhasil diselaraskan dengan naskah.';
+      setVisualPlanSummary(planSummary);
+
+      const mergedActs: StoryboardAct[] = activeIdea.acts.map((act, idx) => {
+        const isLast = idx === activeIdea.acts.length - 1;
+        const planned =
+          data.acts.find((p) => p.key === act.key) ?? data.acts[idx];
+        if (!planned) return act;
+        const queryChanged =
+          Boolean(planned.pexelsQuery) &&
+          planned.pexelsQuery.trim().toLowerCase() !== (act.pexelsQuery || '').trim().toLowerCase();
+
+        return {
+          ...act,
+          visualMode: isLast ? 'animation' : planned.visualMode,
+          sceneTheme: isLast ? 'endcard' : planned.sceneTheme,
+          pexelsQuery: isLast ? '' : planned.pexelsQuery || act.pexelsQuery,
+          pexelsBackupQuery: isLast ? '' : planned.pexelsBackupQuery || '',
+          pexelsSubject: isLast ? '' : planned.pexelsSubject || '',
+          vethinkPrompt: isLast ? '' : planned.vethinkPrompt || act.vethinkPrompt,
+          visualRationale: planned.visualRationale || act.visualRationale,
+          chipText: planned.chipText?.trim() ? planned.chipText.trim() : act.chipText,
+          pexelsClip:
+            isLast || planned.visualMode === 'animation' || queryChanged ? null : act.pexelsClip,
+        };
+      });
+
+      updateActiveIdea((idea) => ({
+        ...idea,
+        acts: mergedActs,
+      }));
+
+      let pexelsStats = { attached: 0, skippedAnimation: 0, fallbackToAnimation: 0 };
+      if (pexelsConfigured !== false) {
+        setVisualDirectorStep('2/3 Mencari klip Pexels relevan...');
+        pexelsStats = await handleAutoFillPexelsAll(mergedActs, {
+          respectAnimationOnly: true,
+          clearUnmatched: true,
+          silentNotice: true,
+        });
+      }
+
+      let vethinkGenerated = 0;
+      if (visualDirectorIncludeVethink) {
+        const targets = mergedActs
+          .map((act, idx) => ({ act, idx }))
+          .filter(
+            ({ act, idx }) =>
+              idx < mergedActs.length - 1 &&
+              act.sceneTheme !== 'endcard' &&
+              (act.visualMode === 'animation' || act.visualMode === 'hybrid' || !act.pexelsClip)
+          );
+        if (targets.length > 0) {
+          setVethinkAutoProgress({ done: 0, total: targets.length });
+          try {
+            for (let i = 0; i < targets.length; i += 1) {
+              const { act, idx } = targets[i];
+              setVisualDirectorStep(`3/3 Membuat animasi Vethink (${i + 1}/${targets.length})...`);
+              setVethinkGeneratingAct(act.key);
+              const prompt =
+                act.vethinkPrompt?.trim() || suggestVethinkAnimationPrompt(activeIdea.title, act);
+              const scene = await requestVethinkAnimation(prompt, false);
+              updateActiveIdea((idea) => ({
+                ...idea,
+                acts: idea.acts.map((cur, curIdx) =>
+                  curIdx === idx
+                    ? {
+                        ...cur,
+                        vethinkPrompt: prompt,
+                        vethinkScene: scene,
+                        visualMode: cur.pexelsClip ? 'hybrid' : 'animation',
+                      }
+                    : cur
+                ),
+              }));
+              vethinkGenerated += 1;
+              setVethinkAutoProgress({ done: i + 1, total: targets.length });
+            }
+          } catch (vErr) {
+            const vMsg =
+              vErr instanceof Error ? vErr.message : 'Sebagian animasi Vethink gagal dibuat.';
+            setVethinkError(vMsg);
+          } finally {
+            setVethinkGeneratingAct(null);
+            setVethinkAutoProgress(null);
+          }
+        }
+      }
+
+      const parts = [
+        `Rencana AI selesai`,
+        pexelsStats.attached > 0 ? `${pexelsStats.attached} klip Pexels cocok` : '',
+        pexelsStats.fallbackToAnimation > 0
+          ? `${pexelsStats.fallbackToAnimation} babak tanpa klip kuat dialihkan ke animasi`
+          : '',
+        vethinkGenerated > 0 ? `${vethinkGenerated} animasi Vethink siap` : '',
+      ].filter(Boolean);
+      setNotice(`${parts.join(' · ')}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menjalankan Sutradara Visual AI.';
+      setVisualDirectorError(msg);
+      setNotice(msg);
+    } finally {
+      setVisualDirectorBusy(false);
+      setVisualDirectorStep(null);
+    }
+  };
+
+  const handleApplyModeAll = (mode: ActVisualMode) => {
+    updateActiveIdea((idea) => ({
+      ...idea,
+      acts: idea.acts.map((act, idx) => {
+        const theme = resolveSceneTheme(act, idx, idea.acts.length, idea.title);
+        if (theme === 'endcard') return act;
+        return { ...act, visualMode: mode };
+      }),
+    }));
+    const label = ACT_VISUAL_MODE_OPTIONS.find((o) => o.value === mode)?.label ?? mode;
+    setNotice(`Mode visual babak 1–5 diubah ke "${label}".`);
+  };
+
+  const requestVethinkAnimation = async (
+    prompt: string,
+    edit: boolean,
+    currentScene?: VethinkAnimScene | null
+  ): Promise<VethinkAnimScene> => {
+    const res = await fetch('/api/studio/animation/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt,
+        edit,
+        quality: vethinkQuality,
+        currentScene: edit ? currentScene : undefined,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      scene?: unknown;
+      error?: string;
+    } | null;
+    if (!res.ok) {
+      throw new Error(data?.error || 'Gagal membuat animasi di Studio Animasi Vethink.');
+    }
+    const clean = sanitizeVethinkAnimScene(data?.scene, prompt);
+    if (!clean) {
+      throw new Error('Respons animasi dari Studio Animasi Vethink tidak berisi gambar yang valid.');
+    }
+    return clean;
+  };
+
+  const handleGenerateVethinkForAct = async (idx: number, edit = false) => {
+    if (!activeIdea || vethinkGeneratingAct || vethinkAutoProgress) return;
+    const act = activeIdea.acts[idx];
+    if (!act) return;
+    const prompt = suggestVethinkAnimationPrompt(activeIdea.title, act).trim();
+    if (prompt.length < 2) {
+      setVethinkError('Isi prompt animasi minimal 2 karakter.');
+      return;
+    }
+    if (edit && !act.vethinkScene) {
+      setVethinkError('Buat animasi dulu sebelum mengubahnya.');
+      return;
+    }
+
+    setVethinkError(null);
+    setVethinkGeneratingAct(act.key);
+    setNotice(
+      edit
+        ? `Mengubah animasi ${act.label} di Studio Animasi Vethink...`
+        : `Membuat animasi ${act.label} di Studio Animasi Vethink...`
+    );
+
+    try {
+      const scene = await requestVethinkAnimation(prompt, edit, act.vethinkScene);
+      handleActChange(idx, {
+        vethinkPrompt: prompt,
+        vethinkScene: scene,
+        visualMode: act.pexelsClip ? 'hybrid' : act.visualMode === 'pexels' ? 'hybrid' : 'animation',
+      });
+      setNotice(`Animasi "${scene.title}" siap di ${act.label} (${scene.parts.length} bagian).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuat animasi.';
+      setVethinkError(msg);
+      setNotice(msg);
+    } finally {
+      setVethinkGeneratingAct(null);
+    }
+  };
+
+  const handleAutoGenerateVethinkAll = async () => {
+    if (!activeIdea || vethinkAutoProgress || vethinkGeneratingAct) return;
+    const targetIndices = activeIdea.acts
+      .map((act, idx) => ({ act, idx }))
+      .filter(({ act, idx }) => resolveSceneTheme(act, idx, activeIdea.acts.length, activeIdea.title) !== 'endcard');
+    if (targetIndices.length === 0) return;
+
+    setVethinkError(null);
+    setVethinkAutoProgress({ done: 0, total: targetIndices.length });
+    setNotice(`Membuat ${targetIndices.length} animasi vektor via Studio Animasi Vethink...`);
+
+    let succeeded = 0;
+    try {
+      for (let i = 0; i < targetIndices.length; i += 1) {
+        const { act, idx } = targetIndices[i];
+        const prompt = suggestVethinkAnimationPrompt(activeIdea.title, act);
+        setVethinkGeneratingAct(act.key);
+        const scene = await requestVethinkAnimation(prompt, false);
+        handleActChange(idx, {
+          vethinkPrompt: prompt,
+          vethinkScene: scene,
+          visualMode: act.pexelsClip ? 'hybrid' : 'animation',
+        });
+        succeeded += 1;
+        setVethinkAutoProgress({ done: i + 1, total: targetIndices.length });
+      }
+      setNotice(`${succeeded} animasi pastel dari Studio Animasi Vethink berhasil dipasang.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuat animasi otomatis.';
+      setVethinkError(msg);
+      setNotice(
+        succeeded > 0
+          ? `${succeeded} babak selesai, namun terhenti: ${msg}`
+          : msg
+      );
+    } finally {
+      setVethinkGeneratingAct(null);
+      setVethinkAutoProgress(null);
+    }
+  };
+
   const handleAudioPick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -381,7 +1022,36 @@ export function ContentLabView({
     audioObjectUrlRef.current = url;
     setAudioUrl(url);
     setAudioName(file.name);
-    setNotice(`Attached voice-over "${file.name}" for live sync.`);
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setAudioDataUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+
+    const probe = new Audio();
+    probe.preload = 'metadata';
+    probe.onloadedmetadata = () => {
+      if (Number.isFinite(probe.duration) && probe.duration > 0) {
+        const dur = Number(probe.duration.toFixed(1));
+        setAudioDurationSec(dur);
+        updateActiveIdea((idea) => ({
+          ...idea,
+          acts: syncActsToVoDuration(idea.acts, dur),
+        }));
+        setNotice(`Attached "${file.name}" (${dur.toFixed(1)}s) & synced storyboard timing.`);
+      } else {
+        setAudioDurationSec(null);
+        setNotice(`Attached voice-over "${file.name}" for live sync.`);
+      }
+    };
+    probe.onerror = () => {
+      setAudioDurationSec(null);
+      setNotice(`Attached voice-over "${file.name}" for live sync.`);
+    };
+    probe.src = url;
   };
 
   const handleLogoPick = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -398,16 +1068,85 @@ export function ContentLabView({
     reader.readAsDataURL(file);
   };
 
-  const handleExportHtml = () => {
+  const resolveLogoAsDataUrl = async (): Promise<string | null> => {
+    const src = logoDataUrl || DEFAULT_VETHINK_LOGO_URL;
+    if (!src) return null;
+    if (src.startsWith('data:')) return src;
+    try {
+      const res = await fetch(src);
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const handleRenderVideo = async () => {
+    if (!activeIdea || renderingVideo) return;
+    const controller = new AbortController();
+    renderAbortRef.current = controller;
+    setRenderingVideo(true);
+    setRenderProgress({ pct: 0, cur: 0, total: audioDurationSec ?? totalSec });
+    setNotice('Merender animasi 9:16 + menggabungkan audio VO...');
+
+    try {
+      const result = await renderReelVideoWithVo({
+        idea: activeIdea,
+        watermark: labState.watermarkHandle || DEFAULT_VETHINK_NAME,
+        logoUrl: logoDataUrl || DEFAULT_VETHINK_LOGO_URL,
+        audioUrl,
+        onProgress: (pct, cur, total) => setRenderProgress({ pct, cur, total }),
+        signal: controller.signal,
+      });
+
+      const downloadUrl = URL.createObjectURL(result.blob);
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = result.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(downloadUrl), 4000);
+      setNotice(
+        audioUrl
+          ? `Video + VO berhasil dirender dan diunduh (${result.filename}).`
+          : `Video animasi berhasil dirender dan diunduh (${result.filename}).`
+      );
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Gagal merender video.');
+    } finally {
+      setRenderingVideo(false);
+      setRenderProgress(null);
+      renderAbortRef.current = null;
+    }
+  };
+
+  const handleCancelRender = () => {
+    renderAbortRef.current?.abort();
+  };
+
+  const handleExportHtml = async () => {
     if (!activeIdea) return;
+    const embeddedLogo = await resolveLogoAsDataUrl();
     const html = buildStandaloneReelHtml(
       activeIdea,
       labState.watermarkHandle || defaultHandle,
-      logoDataUrl
+      embeddedLogo,
+      audioDataUrl
     );
     const slug = activeIdea.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36);
     downloadTextFile(`${slug || 'reel'}-360x640.html`, html, 'text/html;charset=utf-8');
-    setNotice('Exported standalone 360×640 animated Reel HTML.');
+    setNotice(
+      audioDataUrl
+        ? 'Exported standalone 360×640 animated Reel HTML dengan logo Vethink.id & audio VO tersemat.'
+        : 'Exported standalone 360×640 animated Reel HTML dengan logo Vethink.id.'
+    );
   };
 
   const handleExportScript = () => {
@@ -761,7 +1500,7 @@ export function ContentLabView({
                         watermarkHandle: e.target.value,
                       }))
                     }
-                    placeholder="@vethink.id"
+                    placeholder="@Vethink.id"
                     className="w-full rounded-md border border-[#D0D5DD] px-3 py-2 text-sm font-mono text-[#101828] focus:outline-none focus:ring-2 focus:ring-[#C42B27]/25 focus:border-[#C42B27]"
                   />
                 </div>
@@ -810,6 +1549,235 @@ export function ContentLabView({
                   />
                 </label>
               </div>
+
+              {audioUrl && audioDurationSec !== null && (
+                <div className="rounded-md border border-[#ABEFC6] bg-[#ECFDF3] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[#067647] font-medium">
+                    VO aktif ({audioDurationSec.toFixed(1)}s) — animasi &amp; subtitle disinkronkan ke naskah.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleSyncToVoAndScript(audioDurationSec)}
+                    className="inline-flex items-center gap-1 rounded bg-[#067647] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#05603A] cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    Sesuaikan Ulang ke VO &amp; Script
+                  </button>
+                </div>
+              )}
+
+              {/* Sutradara Visual AI Control Card */}
+              <div className="rounded-md border border-[#142834]/20 bg-[#F8FAFC] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[#142834] flex items-center gap-1.5">
+                      <Wand2 className="h-3.5 w-3.5 text-[#C42B27]" aria-hidden="true" />
+                      Sutradara Visual AI (Selaras Naskah)
+                    </p>
+                    <p className="text-[11px] text-[#475467] mt-0.5">
+                      Membaca seluruh 6 babak sekaligus untuk menentukan mode tampil, kata kunci Pexels (+ cadangan), dan prompt animasi Vethink yang benar-benar nyambung.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRunVisualDirector}
+                    disabled={
+                      visualDirectorBusy ||
+                      pexelsAutoLoading ||
+                      Boolean(vethinkAutoProgress || vethinkGeneratingAct)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#C42B27] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#A8231F] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {visualDirectorBusy ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        {visualDirectorStep || 'Menyelaraskan...'}
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                        Selaraskan Semua Visual
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-[11px] text-[#344054] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={visualDirectorIncludeVethink}
+                    disabled={visualDirectorBusy}
+                    onChange={(e) => setVisualDirectorIncludeVethink(e.target.checked)}
+                    className="accent-[#6D28D9]"
+                  />
+                  <span>Sekaligus buat animasi Studio Vethink (lebih lama, ~15 dtk/babak)</span>
+                </label>
+
+                {visualPlanSummary && (
+                  <p className="rounded border border-[#D0D5DD] bg-white px-2.5 py-1.5 text-[11px] text-[#344054]">
+                    <span className="font-semibold text-[#142834]">Arahan AI:</span>{' '}
+                    {visualPlanSummary}
+                  </p>
+                )}
+
+                {visualDirectorError && (
+                  <p className="text-[11px] font-medium text-[#991B1B]" role="alert">
+                    {visualDirectorError}
+                  </p>
+                )}
+              </div>
+
+              {/* Hybrid Pexels Footage Controls */}
+              <div className="rounded-md border border-[#E4E7EC] bg-[#F7F5EE] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#142834] flex items-center gap-1.5">
+                      <Video className="h-3.5 w-3.5 text-[#C42B27]" aria-hidden="true" />
+                      Gabungan Animasi + Video Pexels
+                    </p>
+                    <p className="text-[11px] text-[#475467]">
+                      {pexelsConfigured === true
+                        ? 'Pexels siap — hanya memilih klip vertikal dengan skor kecocokan kuat/alternatif.'
+                        : pexelsConfigured === false
+                        ? 'Pasang PEXELS_API_KEY di Settings → Secrets untuk mengambil stok video gratis dari Pexels.'
+                        : 'Memeriksa status koneksi Pexels...'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleAutoFillPexelsAll()}
+                    disabled={pexelsAutoLoading || visualDirectorBusy || pexelsConfigured === false}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#142834] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#1D394A] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {pexelsAutoLoading ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        Mengambil video...
+                      </>
+                    ) : (
+                      <>
+                        <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                        Ambil Pexels Otomatis
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {pexelsError && (
+                  <p className="text-[11px] font-medium text-[#991B1B]" role="alert">
+                    {pexelsError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E4E7EC]/80 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[#667085]">Terapkan ke babak 1–5:</span>
+                    {ACT_VISUAL_MODE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => handleApplyModeAll(opt.value)}
+                        className="rounded border border-[#D0D5DD] bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#142834] hover:border-[#142834] cursor-pointer whitespace-nowrap"
+                      >
+                        {opt.value === 'hybrid'
+                          ? 'Hybrid'
+                          : opt.value === 'pexels'
+                          ? 'Pexels Saja'
+                          : 'Animasi Saja'}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[10.5px] text-[#667085]">
+                    {activeIdea.acts.filter((a) => a.pexelsClip).length} babak memakai klip Pexels
+                  </span>
+                </div>
+              </div>
+
+              {/* Studio Animasi Vethink Integration Panel */}
+              <div className="rounded-md border border-[#E4E7EC] bg-[#F5F2FF] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#142834] flex items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5 text-[#6D28D9]" aria-hidden="true" />
+                      Studio Animasi Vethink (9:16 Kartun Pastel)
+                    </p>
+                    <p className="text-[11px] text-[#475467]">
+                      Terhubung ke server Studio Animasi Vethink untuk membuat karakter &amp; objek vektor per babak (bisa digabung di atas video Pexels).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div
+                      className="inline-flex items-center rounded border border-[#D0D5DD] bg-white p-0.5 text-[10.5px]"
+                      role="group"
+                      aria-label="Kualitas animasi Vethink"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setVethinkQuality('default')}
+                        disabled={Boolean(vethinkAutoProgress || vethinkGeneratingAct)}
+                        className={`px-2 py-0.5 rounded font-medium cursor-pointer disabled:opacity-50 ${
+                          vethinkQuality === 'default'
+                            ? 'bg-[#142834] text-white'
+                            : 'text-[#475467] hover:text-[#101828]'
+                        }`}
+                      >
+                        Cepat
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVethinkQuality('complex')}
+                        disabled={Boolean(vethinkAutoProgress || vethinkGeneratingAct)}
+                        className={`px-2 py-0.5 rounded font-medium cursor-pointer disabled:opacity-50 ${
+                          vethinkQuality === 'complex'
+                            ? 'bg-[#142834] text-white'
+                            : 'text-[#475467] hover:text-[#101828]'
+                        }`}
+                      >
+                        Detail
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleAutoGenerateVethinkAll}
+                      disabled={Boolean(vethinkAutoProgress || vethinkGeneratingAct)}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#6D28D9] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#5B21B6] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {vethinkAutoProgress ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          Membuat ({vethinkAutoProgress.done}/{vethinkAutoProgress.total})
+                        </>
+                      ) : (
+                        <>
+                          <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          Buat Animasi Otomatis
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {vethinkError && (
+                  <p className="text-[11px] font-medium text-[#991B1B]" role="alert">
+                    {vethinkError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#DDD6FE]/70 text-[10.5px] text-[#475467]">
+                  <span>
+                    {activeIdea.acts.filter((a) => a.vethinkScene).length} babak memakai animasi Studio Animasi Vethink
+                  </span>
+                  <a
+                    href={vethinkStudioUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-[#5B21B6] hover:underline"
+                  >
+                    Buka Studio Animasi Vethink
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                </div>
+              </div>
             </section>
 
             {/* 6-Act Editable Cards */}
@@ -843,17 +1811,18 @@ export function ContentLabView({
                         <span>Sec</span>
                         <input
                           type="number"
-                          min={3}
+                          step="0.1"
+                          min={1.5}
                           max={30}
                           value={act.durationSec}
                           onChange={(e) =>
                             handleActChange(
                               idx,
-                              { durationSec: Math.max(3, Number(e.target.value) || 3) },
+                              { durationSec: Math.max(1.5, Number(e.target.value) || 3) },
                               true
                             )
                           }
-                          className="w-14 rounded border border-[#D0D5DD] px-2 py-1 text-xs font-mono text-[#101828] tabular-nums"
+                          className="w-16 rounded border border-[#D0D5DD] px-2 py-1 text-xs font-mono text-[#101828] tabular-nums"
                         />
                       </label>
                       <select
@@ -913,19 +1882,420 @@ export function ContentLabView({
                     />
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#667085] mb-1">
-                      Visual Direction
-                    </label>
-                    <input
-                      type="text"
-                      value={act.visualPrompt}
-                      onChange={(e) =>
-                        handleActChange(idx, { visualPrompt: e.target.value })
-                      }
-                      className="w-full rounded-md border border-[#D0D5DD] px-2.5 py-1.5 text-xs text-[#475467]"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-[#667085] mb-1">
+                        Visual Direction
+                      </label>
+                      <input
+                        type="text"
+                        value={act.visualPrompt}
+                        onChange={(e) =>
+                          handleActChange(idx, { visualPrompt: e.target.value })
+                        }
+                        className="w-full rounded-md border border-[#D0D5DD] px-2.5 py-1.5 text-xs text-[#475467]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`scene-theme-${act.key}`}
+                        className="block text-[11px] font-medium text-[#667085] mb-1"
+                      >
+                        Tema Visual Animasi
+                      </label>
+                      <select
+                        id={`scene-theme-${act.key}`}
+                        value={act.sceneTheme ?? 'auto'}
+                        onChange={(e) =>
+                          handleActChange(idx, {
+                            sceneTheme: e.target.value as SceneTheme,
+                          })
+                        }
+                        className="w-full rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1.5 text-xs text-[#101828]"
+                      >
+                        {SCENE_THEME_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      {(act.sceneTheme ?? 'auto') === 'auto' && (
+                        <p className="mt-1 text-[10px] text-[#667085] truncate">
+                          Otomatis →{' '}
+                          {SCENE_THEME_OPTIONS.find(
+                            (o) =>
+                              o.value ===
+                              resolveSceneTheme(act, idx, activeIdea.acts.length, activeIdea.title)
+                          )?.label ?? 'Animasi'}
+                        </p>
+                      )}
+                    </div>
                   </div>
+
+                  {/* Per-Act Visual Mode & Pexels Stock Clip Picker */}
+                  {(() => {
+                    const resolved = resolveSceneTheme(
+                      act,
+                      idx,
+                      activeIdea.acts.length,
+                      activeIdea.title
+                    );
+                    const queryVal =
+                      act.pexelsQuery ?? suggestPexelsQuery(activeIdea.title, act, resolved);
+                    const modeVal: ActVisualMode =
+                      act.visualMode ??
+                      (act.pexelsClip && resolved !== 'endcard' ? 'hybrid' : 'animation');
+                    const candidates = pexelsCandidates[act.key] ?? [];
+                    const isSearching = pexelsSearchingAct === act.key;
+
+                    return (
+                      <div className="pt-2.5 border-t border-[#ECEEF2] space-y-2">
+                        {act.visualRationale && (
+                          <p className="text-[11px] italic text-[#475467] leading-snug">
+                            Alasan visual: {act.visualRationale}
+                          </p>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                          <div className="sm:col-span-4">
+                            <label
+                              htmlFor={`visual-mode-${act.key}`}
+                              className="block text-[10.5px] font-medium text-[#667085] mb-1"
+                            >
+                              Mode Tampilan Babak
+                            </label>
+                            <select
+                              id={`visual-mode-${act.key}`}
+                              value={modeVal}
+                              onChange={(e) =>
+                                handleActChange(idx, {
+                                  visualMode: e.target.value as ActVisualMode,
+                                })
+                              }
+                              className="w-full rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1.5 text-xs text-[#101828]"
+                            >
+                              {ACT_VISUAL_MODE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="sm:col-span-6">
+                            <label
+                              htmlFor={`pexels-query-${act.key}`}
+                              className="block text-[10.5px] font-medium text-[#667085] mb-1"
+                            >
+                              Kata Kunci Pexels (EN)
+                            </label>
+                            <input
+                              id={`pexels-query-${act.key}`}
+                              type="text"
+                              value={queryVal}
+                              onChange={(e) =>
+                                handleActChange(idx, { pexelsQuery: e.target.value })
+                              }
+                              placeholder="contoh: scared cat thunderstorm"
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSearchPexelsForAct(idx, 1);
+                                }
+                              }}
+                              className="w-full rounded-md border border-[#D0D5DD] px-2.5 py-1.5 text-xs text-[#101828]"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <button
+                              type="button"
+                              onClick={() => handleSearchPexelsForAct(idx, 1)}
+                              disabled={isSearching || pexelsConfigured === false}
+                              className="w-full inline-flex items-center justify-center gap-1 rounded-md border border-[#142834] bg-white px-2 py-1.5 text-[11px] font-medium text-[#142834] hover:bg-[#F7F5EE] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            >
+                              {isSearching ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              Cari
+                            </button>
+                          </div>
+                        </div>
+
+                        {resolved !== 'endcard' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                            <div className="sm:col-span-8">
+                              <label
+                                htmlFor={`pexels-backup-${act.key}`}
+                                className="block text-[10px] font-medium text-[#667085] mb-0.5"
+                              >
+                                Kata Kunci Cadangan (EN, opsional)
+                              </label>
+                              <input
+                                id={`pexels-backup-${act.key}`}
+                                type="text"
+                                value={act.pexelsBackupQuery ?? ''}
+                                onChange={(e) =>
+                                  handleActChange(idx, { pexelsBackupQuery: e.target.value })
+                                }
+                                placeholder="mis. cat hiding under blanket"
+                                className="w-full rounded-md border border-[#E4E7EC] px-2.5 py-1 text-[11px] text-[#344054]"
+                              />
+                            </div>
+                            <div className="sm:col-span-4">
+                              <label
+                                htmlFor={`pexels-subject-${act.key}`}
+                                className="block text-[10px] font-medium text-[#667085] mb-0.5"
+                              >
+                                Subjek Wajib (EN)
+                              </label>
+                              <input
+                                id={`pexels-subject-${act.key}`}
+                                type="text"
+                                value={act.pexelsSubject ?? ''}
+                                onChange={(e) =>
+                                  handleActChange(idx, { pexelsSubject: e.target.value })
+                                }
+                                placeholder="mis. cat"
+                                className="w-full rounded-md border border-[#E4E7EC] px-2.5 py-1 text-[11px] text-[#344054]"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {act.pexelsClip && (() => {
+                          const q = act.pexelsClip.matchQuality;
+                          const badgeClass =
+                            q === 'high'
+                              ? 'bg-[#ECFDF3] text-[#067647] border-[#ABEFC6]'
+                              : q === 'medium'
+                              ? 'bg-[#FFFAEB] text-[#B54708] border-[#FEDF89]'
+                              : 'bg-[#F2F4F7] text-[#475467] border-[#D0D5DD]';
+                          const badgeLabel =
+                            q === 'high'
+                              ? 'Cocok kuat'
+                              : q === 'medium'
+                              ? 'Alternatif'
+                              : 'Umum';
+                          return (
+                            <div className="flex items-center justify-between gap-2 rounded-md border border-[#E4E7EC] bg-[#F9FAFB] p-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {act.pexelsClip.thumbnailUrl && (
+                                  <img
+                                    src={act.pexelsClip.thumbnailUrl}
+                                    alt={act.pexelsClip.title || `Pexels clip by ${act.pexelsClip.author}`}
+                                    className="h-12 w-8 rounded object-cover shrink-0 bg-[#101828]"
+                                  />
+                                )}
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <p className="text-[11px] font-medium text-[#101828] truncate max-w-[200px]">
+                                      {act.pexelsClip.title || `Video Pexels #${act.pexelsClip.id}`} · {act.pexelsClip.duration}s
+                                    </p>
+                                    {q && (
+                                      <span
+                                        className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[9.5px] font-medium leading-none ${badgeClass}`}
+                                      >
+                                        {badgeLabel}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[10px] text-[#667085] truncate">
+                                    Oleh {act.pexelsClip.author} · &ldquo;{act.pexelsClip.matchedQuery || act.pexelsClip.query}&rdquo;
+                                    {act.pexelsClip.matchedTokens && act.pexelsClip.matchedTokens.length > 0
+                                      ? ` · Kata cocok: ${act.pexelsClip.matchedTokens.join(', ')}`
+                                      : ''}
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleActChange(idx, {
+                                    pexelsClip: null,
+                                    visualMode: 'animation',
+                                  })
+                                }
+                                aria-label="Hapus klip Pexels dari babak ini"
+                                className="p-1 rounded text-[#98A2B3] hover:text-[#991B1B] hover:bg-[#FEE4E2] cursor-pointer shrink-0"
+                              >
+                                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          );
+                        })()}
+
+                        {candidates.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            <div className="flex items-center justify-between gap-2 text-[10px] text-[#667085]">
+                              <span className="truncate">
+                                Hasil untuk &ldquo;{pexelsNormalizedByAct[act.key] || queryVal}&rdquo; (hal.{' '}
+                                {pexelsPageByAct[act.key] || 1})
+                              </span>
+                              {pexelsHasMoreByAct[act.key] && (
+                                <button
+                                  type="button"
+                                  disabled={isSearching}
+                                  onClick={() =>
+                                    handleSearchPexelsForAct(idx, (pexelsPageByAct[act.key] || 1) + 1)
+                                  }
+                                  className="font-medium text-[#C42B27] hover:underline cursor-pointer shrink-0 disabled:opacity-50"
+                                >
+                                  Cari klip lain →
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-4 gap-2">
+                              {candidates.map((clip) => {
+                                const selected = act.pexelsClip?.id === clip.id;
+                                const dotColor =
+                                  clip.matchQuality === 'high'
+                                    ? 'bg-[#12B76A]'
+                                    : clip.matchQuality === 'medium'
+                                    ? 'bg-[#F79009]'
+                                    : 'bg-[#98A2B3]';
+                                const qualityText =
+                                  clip.matchQuality === 'high'
+                                    ? 'Kuat'
+                                    : clip.matchQuality === 'medium'
+                                    ? 'Alt'
+                                    : 'Umum';
+                                return (
+                                  <button
+                                    key={clip.id}
+                                    type="button"
+                                    title={clip.title ? `${clip.title} (${clip.duration}s)` : undefined}
+                                    onClick={() =>
+                                      handleActChange(idx, {
+                                        pexelsClip: clip,
+                                        pexelsQuery: clip.query,
+                                        visualMode: modeVal === 'animation' ? 'hybrid' : modeVal,
+                                      })
+                                    }
+                                    className={`group relative aspect-[9/14] rounded overflow-hidden border text-left cursor-pointer ${
+                                      selected
+                                        ? 'border-[#C42B27] ring-2 ring-[#C42B27]/30'
+                                        : 'border-[#D0D5DD] hover:border-[#142834]'
+                                    }`}
+                                  >
+                                    {clip.thumbnailUrl && (
+                                      <img
+                                        src={clip.thumbnailUrl}
+                                        alt={clip.title || `Video Pexels oleh ${clip.author}`}
+                                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                                      />
+                                    )}
+                                    {clip.matchQuality && (
+                                      <span className="absolute top-1 left-1 inline-flex items-center gap-1 rounded bg-[#101828]/80 px-1 py-0.5 text-[8px] font-medium text-white">
+                                        <span className={`h-1.5 w-1.5 rounded-full ${dotColor}`} />
+                                        {qualityText}
+                                      </span>
+                                    )}
+                                    <span className="absolute inset-x-0 bottom-0 bg-[#101828]/82 px-1 py-1 text-[8.5px] leading-tight text-white">
+                                      <span className="block truncate font-medium">
+                                        {clip.title || clip.author}
+                                      </span>
+                                      <span className="block truncate text-[#CBD5E1]">
+                                        {clip.duration}s · {clip.author}
+                                      </span>
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Per-Act Studio Animasi Vethink Generator */}
+                        {resolved !== 'endcard' && (
+                          <div className="pt-2 border-t border-dashed border-[#DDD6FE] space-y-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                              <div className={act.vethinkScene ? 'sm:col-span-7' : 'sm:col-span-9'}>
+                                <label
+                                  htmlFor={`vethink-prompt-${act.key}`}
+                                  className="block text-[10.5px] font-medium text-[#5B21B6] mb-1"
+                                >
+                                  Prompt Studio Animasi Vethink (9:16 Kartun Pastel)
+                                </label>
+                                <input
+                                  id={`vethink-prompt-${act.key}`}
+                                  type="text"
+                                  maxLength={200}
+                                  value={
+                                    act.vethinkPrompt ??
+                                    suggestVethinkAnimationPrompt(activeIdea.title, act)
+                                  }
+                                  onChange={(e) =>
+                                    handleActChange(idx, { vethinkPrompt: e.target.value })
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleGenerateVethinkForAct(idx, false);
+                                    }
+                                  }}
+                                  placeholder="mis. kucing kaget mendengar petir"
+                                  className="w-full rounded-md border border-[#D0D5DD] px-2.5 py-1.5 text-xs text-[#101828]"
+                                />
+                              </div>
+                              <div className={act.vethinkScene ? 'sm:col-span-5 flex gap-1.5' : 'sm:col-span-3'}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleGenerateVethinkForAct(idx, false)}
+                                  disabled={Boolean(vethinkGeneratingAct || vethinkAutoProgress)}
+                                  className="flex-1 inline-flex items-center justify-center gap-1 rounded-md bg-[#6D28D9] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#5B21B6] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                >
+                                  {vethinkGeneratingAct === act.key ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                                  )}
+                                  Buat
+                                </button>
+                                {act.vethinkScene && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleGenerateVethinkForAct(idx, true)}
+                                    disabled={Boolean(vethinkGeneratingAct || vethinkAutoProgress)}
+                                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-[#6D28D9] bg-white px-2 py-1.5 text-[11px] font-medium text-[#5B21B6] hover:bg-[#F5F2FF] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                  >
+                                    Ubah
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {act.vethinkScene && (
+                              <div className="flex items-center justify-between gap-2 rounded-md border border-[#DDD6FE] bg-[#F5F2FF] p-2">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <VethinkSceneThumb scene={act.vethinkScene} />
+                                  <div className="min-w-0">
+                                    <p className="text-[11px] font-medium text-[#101828] truncate">
+                                      {act.vethinkScene.title}
+                                    </p>
+                                    <p className="text-[10px] text-[#5B21B6] truncate">
+                                      Studio Animasi Vethink · {act.vethinkScene.parts.length} bagian bergerak
+                                    </p>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleActChange(idx, { vethinkScene: null })}
+                                  aria-label="Hapus animasi Studio Vethink dari babak ini"
+                                  className="p-1 rounded text-[#98A2B3] hover:text-[#991B1B] hover:bg-[#FEE4E2] cursor-pointer shrink-0"
+                                >
+                                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </article>
               ))}
             </section>
@@ -986,9 +2356,47 @@ export function ContentLabView({
                 watermarkHandle={labState.watermarkHandle || defaultHandle}
                 logoUrl={logoDataUrl}
                 audioUrl={audioUrl}
+                audioLabel={audioName}
               />
 
               <div className="pt-3 border-t border-[#ECEEF2] space-y-2">
+                {renderingVideo && renderProgress ? (
+                  <div className="rounded-md border border-[#142834]/20 bg-[#F7F5EE] p-3 space-y-2">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[#142834]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#C42B27]" aria-hidden="true" />
+                        Merender video {audioUrl ? '+ VO' : ''}...
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        {renderProgress.pct}% ({renderProgress.cur.toFixed(1)}s / {renderProgress.total.toFixed(1)}s)
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-[#DCE4E8] overflow-hidden">
+                      <div
+                        className="h-full bg-[#C42B27] transition-all"
+                        style={{ width: `${renderProgress.pct}%` }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCancelRender}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#991B1B] hover:underline cursor-pointer"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                      Batalkan render
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleRenderVideo}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#142834] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1D394A] cursor-pointer"
+                  >
+                    <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                    {audioUrl ? 'Render & Unduh Video + VO' : 'Render & Unduh Video Animasi'}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handleExportHtml}
@@ -1016,7 +2424,7 @@ export function ContentLabView({
                   </button>
                 </div>
                 <p className="text-[11px] text-[#667085] leading-relaxed pt-1">
-                  Single-file HTML export includes no external scripts or assets and uses transform-box safe CSS animation wrappers.
+                  Render video berjalan langsung di browser (720×1280, 30 fps) dengan menggabungkan animasi <strong>Studio Animasi Vethink</strong>, klip <strong>Pexels</strong>, logo <strong>Vethink.id</strong>, subtitle progresif, dan audio VO Anda ke satu berkas video.
                 </p>
               </div>
             </section>

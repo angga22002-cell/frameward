@@ -133,6 +133,68 @@ export const BANNED_WARMUP_PHRASES = [
 export const ELEVENLABS_SETTINGS_LINE =
   'Setelan ElevenLabs: Multilingual v2, stability 0,45, speed 1,08-1,10.';
 
+export const SUARAREELS_STUDIO_URL = 'https://suarareels-studio.ai.studio/';
+
+export interface SuaraReelsVoicePreset {
+  id: string;
+  name: string;
+  voiceId: 'Kore' | 'Puck' | 'Zephyr' | 'Charon' | 'Fenrir';
+  character: string;
+  defaultStyle: string;
+}
+
+export const SUARAREELS_VOICES: readonly SuaraReelsVoicePreset[] = [
+  {
+    id: 'bima-doc',
+    name: 'Bima',
+    voiceId: 'Charon',
+    character: 'Dalam, berwibawa & tenang (Dokumenter)',
+    defaultStyle: 'Suara berat berwibawa, tempo terukur seperti narator dokumenter',
+  },
+  {
+    id: 'arif-news',
+    name: 'Arif',
+    voiceId: 'Charon',
+    character: 'Kredibel, rapi & informatif (Edukasi)',
+    defaultStyle: 'Jelas, profesional, tempo stabil seperti pembawa berita modern',
+  },
+  {
+    id: 'nadia-lifestyle',
+    name: 'Nadia',
+    voiceId: 'Kore',
+    character: 'Jernih, hangat & ramah (Lifestyle)',
+    defaultStyle: 'Ramah, natural, artikulasi jelas seperti kreator lifestyle Indonesia',
+  },
+  {
+    id: 'raka-hook',
+    name: 'Raka',
+    voiceId: 'Puck',
+    character: 'Enerjik, cepat & ceria (Hook FYP)',
+    defaultStyle: 'Antusias, tempo lincah, penuh energi seperti host video pendek',
+  },
+  {
+    id: 'laras-story',
+    name: 'Laras',
+    voiceId: 'Zephyr',
+    character: 'Lembut, tenang & empatik (Storytelling)',
+    defaultStyle: 'Lembut, hangat, ritme tenang dan menyentuh untuk storytelling',
+  },
+  {
+    id: 'damar-tech',
+    name: 'Damar',
+    voiceId: 'Fenrir',
+    character: 'Tegas, lugas & modern (Review)',
+    defaultStyle: 'Tegas, langsung ke inti, percaya diri seperti reviewer teknologi',
+  },
+  {
+    id: 'reno-cinema',
+    name: 'Reno',
+    voiceId: 'Fenrir',
+    character: 'Dramatis, intens & sinematik (Plot Twist)',
+    defaultStyle: 'Dramatis, penuh ketegangan, jeda terukur untuk narasi sinematik',
+  },
+] as const;
+
 export const CTA_TEXT = 'Follow dan serap semua ilmunya!';
 
 export const FINISHING_EDITOR_CHECKLIST = [

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -6,10 +6,13 @@ import {
   CheckCircle2,
   Clapperboard,
   Copy,
+  Download,
+  ExternalLink,
   FileText,
   LineChart,
   Loader2,
   Megaphone,
+  Mic,
   PenTool,
   RefreshCw,
   Send,
@@ -17,6 +20,7 @@ import {
   Sparkles,
   Trash2,
   Users,
+  Volume2,
 } from 'lucide-react';
 import type {
   ChannelEvaluation,
@@ -33,11 +37,14 @@ import {
   FINISHING_EDITOR_CHECKLIST,
   formatStoryboardBlocksAsText,
   processPostReleaseMetrics,
+  SUARAREELS_STUDIO_URL,
+  SUARAREELS_VOICES,
   TARGETS,
   type DistributionPackage,
   type RawPostReleaseMetrics,
   type RedaksiDraft,
 } from '../lib/vethinkPipeline';
+import type { TransferredVoAudio } from '../lib/contentLab';
 
 interface RedaksiTeamViewProps {
   channel: CreatorChannel;
@@ -45,7 +52,7 @@ interface RedaksiTeamViewProps {
   evaluation: ChannelEvaluation;
   seedTopic?: string | null;
   onClearSeedTopic?: () => void;
-  onSendToReelsLab: (draft: RedaksiDraft) => void;
+  onSendToReelsLab: (draft: RedaksiDraft, voAudio?: TransferredVoAudio | null) => void;
 }
 
 type DivisionTab = 'kajian' | 'penulisan' | 'distribusi' | 'analitik';
@@ -102,7 +109,11 @@ export function RedaksiTeamView({
   onSendToReelsLab,
 }: RedaksiTeamViewProps) {
   const storageKey = `frameward_redaksi_v1_${channel.id}`;
-  const defaultHandle = channel.handle?.trim() || '@vethink';
+  const rawHandle = channel.handle?.trim() || '';
+  const defaultHandle =
+    !rawHandle || /^@?(chartdata|vethink(\.id)?)$/i.test(rawHandle)
+      ? '@Vethink.id'
+      : rawHandle;
 
   const deepReport = useMemo(
     () => analyzeChannelDeep(channel, evaluation, summary),
@@ -120,6 +131,26 @@ export function RedaksiTeamView({
 
   // Distribusi exact duration input
   const [exactDurationInput, setExactDurationInput] = useState('38.5');
+
+  // SuaraReels Studio VO generator state
+  const [voPresetId, setVoPresetId] = useState<string>(SUARAREELS_VOICES[0].id);
+  const [voStyle, setVoStyle] = useState<string>(SUARAREELS_VOICES[0].defaultStyle);
+  const [voLanguage, setVoLanguage] = useState<'id-ID' | 'auto' | 'en-US'>('id-ID');
+  const [generatingVo, setGeneratingVo] = useState(false);
+  const [voAudioByDraft, setVoAudioByDraft] = useState<
+    Record<
+      string,
+      { url: string; dataUrl: string; mimeType: string; durationSec: number | null; voiceName: string; name: string }
+    >
+  >({});
+  const voUrlsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    return () => {
+      voUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      voUrlsRef.current = [];
+    };
+  }, []);
 
   // Post-release raw metrics form
   const [logTitle, setLogTitle] = useState('');
@@ -175,6 +206,9 @@ export function RedaksiTeamView({
     state.drafts.find((d) => d.id === state.activeDraftId) ?? state.drafts[0] ?? null;
 
   const activeDist = activeDraft ? state.distributionByDraft[activeDraft.id] ?? null : null;
+  const activeVoAudio = activeDraft ? voAudioByDraft[activeDraft.id] ?? null : null;
+  const selectedVoPreset =
+    SUARAREELS_VOICES.find((p) => p.id === voPresetId) ?? SUARAREELS_VOICES[0];
 
   const scriptAudit = useMemo(() => {
     if (!activeDraft) return null;
@@ -392,6 +426,104 @@ export function RedaksiTeamView({
     }));
   };
 
+  const handleSelectVoPreset = (nextPresetId: string) => {
+    setVoPresetId(nextPresetId);
+    const preset = SUARAREELS_VOICES.find((p) => p.id === nextPresetId);
+    if (preset) setVoStyle(preset.defaultStyle);
+  };
+
+  const handleGenerateVo = async () => {
+    if (!activeDraft) return;
+    const scriptText = activeDraft.penulisan.voScriptElevenLabs.trim();
+    if (!scriptText) {
+      setApiError('Naskah VO masih kosong.');
+      return;
+    }
+
+    setApiError(null);
+    setGeneratingVo(true);
+    try {
+      const res = await fetch('/api/studio/vo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: scriptText,
+          voice: selectedVoPreset.voiceId,
+          style: voStyle,
+          language: voLanguage,
+        }),
+      });
+      const data = (await res.json()) as {
+        audioBase64?: string;
+        mimeType?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.audioBase64) {
+        setApiError(data?.error || 'Gagal membuat VO lewat SuaraReels Studio.');
+        return;
+      }
+
+      const mimeType = data.mimeType || 'audio/mpeg';
+      const dataUrl = `data:${mimeType};base64,${data.audioBase64}`;
+      const binaryStr = window.atob(data.audioBase64);
+      const bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i += 1) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      voUrlsRef.current.push(url);
+
+      const durationSec = await new Promise<number | null>((resolve) => {
+        const probe = new Audio();
+        probe.preload = 'metadata';
+        const done = (val: number | null) => {
+          probe.onloadedmetadata = null;
+          probe.onerror = null;
+          resolve(val);
+        };
+        probe.onloadedmetadata = () => {
+          done(
+            Number.isFinite(probe.duration) && probe.duration > 0
+              ? Number(probe.duration.toFixed(1))
+              : null
+          );
+        };
+        probe.onerror = () => done(null);
+        probe.src = url;
+      });
+
+      const slug =
+        activeDraft.topic.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'vo-vethink';
+
+      setVoAudioByDraft((prev) => ({
+        ...prev,
+        [activeDraft.id]: {
+          url,
+          dataUrl,
+          mimeType,
+          durationSec,
+          voiceName: `${selectedVoPreset.name} (${selectedVoPreset.voiceId})`,
+          name: `${slug}.mp3`,
+        },
+      }));
+
+      if (durationSec !== null) {
+        setExactDurationInput(String(durationSec));
+        setLogDuration(String(durationSec));
+        setNotice(
+          `Audio VO dari SuaraReels Studio siap (${durationSec.toFixed(1)}s) & durasi otomatis disalin ke Distribusi.`
+        );
+      } else {
+        setNotice('Audio VO dari SuaraReels Studio siap diputar dan diunduh.');
+      }
+    } catch {
+      setApiError('Tidak dapat terhubung ke proxy SuaraReels Studio.');
+    } finally {
+      setGeneratingVo(false);
+    }
+  };
+
   const handleSavePostReleaseLog = (e: React.FormEvent) => {
     e.preventDefault();
     const views = parseOptionalNumber(logViews);
@@ -594,11 +726,25 @@ export function RedaksiTeamView({
             {activeDraft && (
               <button
                 type="button"
-                onClick={() => onSendToReelsLab(activeDraft)}
+                onClick={() =>
+                  onSendToReelsLab(
+                    activeDraft,
+                    activeVoAudio
+                      ? {
+                          url: activeVoAudio.dataUrl,
+                          dataUrl: activeVoAudio.dataUrl,
+                          mimeType: activeVoAudio.mimeType,
+                          name: activeVoAudio.name,
+                          durationSec: activeVoAudio.durationSec,
+                          voiceName: activeVoAudio.voiceName,
+                        }
+                      : null
+                  )
+                }
                 className="inline-flex items-center gap-1.5 rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1 text-xs font-medium text-[#101828] hover:bg-[#F9FAFB] cursor-pointer whitespace-nowrap"
               >
                 <Clapperboard className="h-3.5 w-3.5 text-[#C42B27]" aria-hidden="true" />
-                Preview 360×640
+                {activeVoAudio ? 'Transfer VO ke Reels Lab' : 'Preview 360×640'}
               </button>
             )}
             {activeDraft && (
@@ -1065,17 +1211,193 @@ export function RedaksiTeamView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onSendToReelsLab(activeDraft)}
+                    onClick={() =>
+                      onSendToReelsLab(
+                        activeDraft,
+                        activeVoAudio
+                          ? {
+                              url: activeVoAudio.dataUrl,
+                              dataUrl: activeVoAudio.dataUrl,
+                              mimeType: activeVoAudio.mimeType,
+                              name: activeVoAudio.name,
+                              durationSec: activeVoAudio.durationSec,
+                              voiceName: activeVoAudio.voiceName,
+                            }
+                          : null
+                      )
+                    }
                     className="w-full inline-flex items-center justify-center gap-2 rounded-md border border-[#D0D5DD] bg-white px-3.5 py-2 text-xs font-medium text-[#101828] hover:bg-[#F9FAFB] cursor-pointer"
                   >
                     <Clapperboard className="h-3.5 w-3.5 text-[#C42B27]" aria-hidden="true" />
-                    Kirim ke Content &amp; Reels Lab (360×640)
+                    {activeVoAudio
+                      ? 'Transfer VO & Naskah ke Content & Reels Lab'
+                      : 'Kirim ke Content & Reels Lab (360×640)'}
                   </button>
                 </div>
 
                 <p className="text-[11px] text-[#667085] leading-relaxed">
-                  Outro default memakai identitas <strong className="text-[#101828]">{defaultHandle}</strong>. Generate audio VO di ElevenLabs eksternal, lalu setor durasi eksaknya ke Divisi Distribusi.
+                  Outro default memakai identitas <strong className="text-[#101828]">{defaultHandle}</strong>. Anda bisa langsung generate VO lewat SuaraReels Studio di bawah ini atau salin naskah ke ElevenLabs eksternal.
                 </p>
+              </section>
+
+              {/* SuaraReels Studio Direct VO Generator */}
+              <section className="rounded-lg border border-[#E4E7EC] bg-white p-5 space-y-3.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-base font-semibold text-[#101828] flex items-center gap-1.5">
+                      <Mic className="h-4 w-4 text-[#C42B27]" aria-hidden="true" />
+                      SuaraReels Studio (VO Langsung)
+                    </h3>
+                    <p className="text-[11px] text-[#667085]">
+                      Terhubung ke suarareels-studio.ai.studio — otomatis membersihkan tag &lt;break&gt; &amp; membaca durasi eksak MP3.
+                    </p>
+                  </div>
+                  <a
+                    href={SUARAREELS_STUDIO_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#475467] hover:text-[#101828] whitespace-nowrap shrink-0"
+                    title="Buka SuaraReels Studio"
+                  >
+                    Buka Studio
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  <div>
+                    <label htmlFor="vo-preset" className="block text-[11px] font-medium text-[#344054] mb-1">
+                      Karakter Suara
+                    </label>
+                    <select
+                      id="vo-preset"
+                      value={voPresetId}
+                      onChange={(e) => handleSelectVoPreset(e.target.value)}
+                      className="w-full rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1.5 text-xs text-[#101828]"
+                    >
+                      {SUARAREELS_VOICES.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.name} — {preset.character}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="vo-lang" className="block text-[11px] font-medium text-[#344054] mb-1">
+                      Bahasa
+                    </label>
+                    <select
+                      id="vo-lang"
+                      value={voLanguage}
+                      onChange={(e) => setVoLanguage(e.target.value as 'id-ID' | 'auto' | 'en-US')}
+                      className="w-full rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1.5 text-xs text-[#101828]"
+                    >
+                      <option value="id-ID">Bahasa Indonesia (id-ID)</option>
+                      <option value="auto">Otomatis</option>
+                      <option value="en-US">English (en-US)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="text-xs">
+                  <label htmlFor="vo-style" className="block text-[11px] font-medium text-[#344054] mb-1">
+                    Gaya / Intonasi Bicara
+                  </label>
+                  <input
+                    id="vo-style"
+                    type="text"
+                    value={voStyle}
+                    onChange={(e) => setVoStyle(e.target.value)}
+                    placeholder="Contoh: Hangat, tegas, tempo lincah"
+                    className="w-full rounded-md border border-[#D0D5DD] px-2.5 py-1.5 text-xs text-[#101828]"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={generatingVo}
+                  onClick={handleGenerateVo}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#101828] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1D2939] disabled:opacity-60 cursor-pointer"
+                >
+                  {generatingVo ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      Membuat audio di SuaraReels Studio…
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      {activeVoAudio ? 'Buat Ulang Audio VO' : 'Generate Audio VO (MP3)'}
+                    </>
+                  )}
+                </button>
+
+                {activeVoAudio && (
+                  <div className="rounded-md border border-[#E4E7EC] bg-[#F9FAFB] p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-[#101828]">{activeVoAudio.voiceName}</span>
+                      {activeVoAudio.durationSec !== null && (
+                        <span
+                          className={`font-mono font-semibold tabular-nums ${
+                            evaluateDurationVeto(activeVoAudio.durationSec).status === 'OPTIMAL'
+                              ? 'text-[#166534]'
+                              : evaluateDurationVeto(activeVoAudio.durationSec).status === 'SAFE'
+                              ? 'text-[#92400E]'
+                              : 'text-[#991B1B]'
+                          }`}
+                        >
+                          {activeVoAudio.durationSec.toFixed(1)}s ·{' '}
+                          {evaluateDurationVeto(activeVoAudio.durationSec).status}
+                        </span>
+                      )}
+                    </div>
+
+                    <audio controls src={activeVoAudio.url} className="w-full h-9" />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={activeVoAudio.url}
+                        download={activeVoAudio.name}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#101828] hover:bg-[#F2F4F7]"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        Unduh MP3
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSendToReelsLab(activeDraft, {
+                            url: activeVoAudio.dataUrl,
+                            dataUrl: activeVoAudio.dataUrl,
+                            mimeType: activeVoAudio.mimeType,
+                            name: activeVoAudio.name,
+                            durationSec: activeVoAudio.durationSec,
+                            voiceName: activeVoAudio.voiceName,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#101828] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#1D2939] cursor-pointer"
+                      >
+                        <Clapperboard className="h-3.5 w-3.5" aria-hidden="true" />
+                        Transfer ke Reels Lab
+                      </button>
+                      {activeVoAudio.durationSec !== null && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExactDurationInput(String(activeVoAudio.durationSec));
+                            setLogDuration(String(activeVoAudio.durationSec));
+                            setActiveTab('distribusi');
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-[#C42B27] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#A8231F] cursor-pointer"
+                        >
+                          Pakai {activeVoAudio.durationSec.toFixed(1)}s di Distribusi
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </section>
             </aside>
           </div>
@@ -1092,7 +1414,7 @@ export function RedaksiTeamView({
                   Paket Rilis CTR, Caption &amp; Brief Visual 3-Detik
                 </h2>
                 <p className="text-xs text-[#667085]">
-                  Masukkan durasi eksak MP3/WAV hasil ElevenLabs agar prompt visual &amp; audit veto durasi presisi.
+                  Masukkan durasi eksak MP3/WAV hasil SuaraReels Studio atau ElevenLabs agar prompt visual &amp; audit veto durasi presisi.
                 </p>
               </div>
 
